@@ -4,7 +4,7 @@
 - `SymptomModel.predict(text) -> list[Symptom] | None`
 - 입력: 누적 STT 텍스트(최대 20,000자). 화자 구분 없음
 - 출력: 증상 목록. score는 모델 확률(검증된 임상 확률 아님), evidence는 원문에 실제 있는 문장
-- `[]`는 "모델을 돌렸지만 증상 없음"이라는 뜻이다(이때 백엔드는 Gemini 증상으로 덮어쓰지 않는다)
+- `[]`는 "모델을 돌렸지만 증상 없음"이라는 뜻이다
 
 학습 때 입력은 발화 텍스트를 [SEP]으로 이은 문자열이었다(`src/text.py`의 `dialogue_text`, 화자 표시 없음).
 STT 텍스트에는 발화 경계가 없으므로 문장 끝(. ? ! 줄바꿈)에서 끊어 [SEP]으로 잇는다.
@@ -22,7 +22,7 @@ from src import config
 # 백엔드 `app/schemas.py`의 SymptomCode에 추가해야 하는 코드 (백엔드 담당과 맞출 것)
 CODES = {
     "고열": "fever",
-    "구토·오심": "vomiting_nausea",
+    "구토·오심": "nausea_vomiting",   # 백엔드 LABEL_CODES와 같게
     "두통": "headache",
     "복통": "abdominal_pain",
     "어지러움": "dizziness",
@@ -32,7 +32,7 @@ CODES = {
 }
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-THRESHOLDS_JSON = os.path.join(HERE, "thresholds.json")   # 08 기준값 조정 결과
+THRESHOLDS_JSON = os.path.join(HERE, "thresholds.json")   # 최종 모델은 모두 0.5 (Gold B 채점·백엔드와 같음)
 SENT_END = re.compile(r"(?<=[.?!])\s+|\n+")
 
 

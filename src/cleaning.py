@@ -51,6 +51,42 @@ def decide_actions(judged, jcfg, modes=None):
     return t
 
 
+def decide_actions_v2(judged, rule, guard_of):
+    """라벨 v2 규칙(config.RuleV2)으로 '처리' 열을 붙인다. 기존 decide_actions와 같은 처리 이름을 쓴다.
+
+    decide_actions는 증상 단위로만 끄고 켤 수 있어서, '삭제는 허용·추가는 금지' 같은 방향별 규칙과
+    열상 안전장치를 표현하려고 따로 만들었다.
+    guard_of: {대화ID: 안전장치에 걸리는지(bool)}. `context_rules.laceration_guard(utterances)`로 만든다.
+              rule.guard에 있는 증상에만 쓴다.
+    반환 표에 '안전장치'(1 = 삭제할 칸이었지만 안전장치에 걸려 guard_action으로 처리) 열도 붙인다.
+    """
+    t = judged.copy()
+    pos = (t["라벨"] == 1).values
+    p_say = t["p_호소"].values
+    p_not = (t["p_없음"] + t["p_부정"]).values
+    can_fix = t["증상"].isin(rule.fix_symptoms).values
+    can_add = t["증상"].isin(rule.add_symptoms).values
+
+    m = t["증상"].isin(rule.guard).values
+    g = t.loc[m, "대화ID"].map(guard_of)
+    assert g.notna().all(), f"guard_of에 없는 대화ID {int(g.isna().sum())}개"
+    guard = np.zeros(len(t), dtype=bool)
+    guard[m] = g.astype(bool).values
+
+    assert rule.guard_action in ("삭제", "그대로"), f"guard_action은 '삭제' 또는 '그대로': {rule.guard_action}"
+    act = np.select(
+        [pos & can_fix & (p_say >= rule.thr_keep),
+         pos & can_fix & (p_not >= rule.thr_del) & guard,
+         pos & can_fix & (p_not >= rule.thr_del),
+         pos & can_fix,
+         ~pos & can_add & (p_say >= rule.thr_add),
+         ~pos & can_add & (p_say >= rule.thr_keep)],
+        ["그대로", rule.guard_action, "없음으로수정", "삭제", "있음으로수정", "삭제"], "그대로")
+    t["처리"] = act
+    t["안전장치"] = (pos & can_fix & (p_not >= rule.thr_del) & guard).astype(int)
+    return t
+
+
 def action_summary(t, df, min_pos, jcfg):
     """증상별 분포표. df: 원래 대화 표(Train 또는 Val 전체). 원래 있음은 판정 안 한 대화(발화 없음)까지 센다.
 
