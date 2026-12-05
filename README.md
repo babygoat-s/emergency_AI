@@ -18,6 +18,119 @@
 
 ![최종 성능](docs/figures/09_GoldB_최종성능.png)
 
+## 아키텍처
+
+### ① 서비스 전체에서 AI의 위치
+
+```mermaid
+flowchart LR
+    CALL([📞 신고 통화 음성<br/>16kHz])
+
+    subgraph SPEECH["음성 처리"]
+        direction TB
+        STT["전사<br/>faster-whisper small<br/>(통화 후 large-v3-turbo로 재확인)"]
+        VAD["말소리 구간 검출<br/>VAD"]
+        SPK["화자 분류<br/>Wav2Vec 2.0<br/>상담원 / 신고자 / 미확인"]
+        VAD --> SPK
+    end
+
+    subgraph SYMPTOM["증상 분류 (이 저장소)"]
+        direction TB
+        A["확정 모델<br/>KoELECTRA · 라벨 v2<br/>A_label_v2.pt"]
+        B["추정 모델<br/>KoELECTRA · 원래 라벨<br/>B_original.pt"]
+    end
+
+    subgraph ADVICE["상담 조언 · 요약"]
+        direction TB
+        RAG["매뉴얼 검색<br/>multilingual-e5-small + Chroma"]
+        LLM["로컬 LLM<br/>Qwen3.5 4B (Ollama)"]
+        RAG --> LLM
+    end
+
+    CALL --> STT
+    CALL --> VAD
+    STT --> MERGE["화자가 붙은 전사"]
+    SPK --> MERGE
+    MERGE --> A
+    MERGE --> B
+    MERGE --> RAG
+    A --> UI1["말한 증상 표시"]
+    B --> UI2["[추정: 증상] 확인하세요"]
+    LLM --> UI3["확인 질문 추천 · 통화 요약"]
+
+    classDef ours fill:#14213D,stroke:#14213D,color:#FFFFFF
+    classDef out fill:#FDECEE,stroke:#D62839,color:#1F2937
+    class A,B ours
+    class UI1,UI2,UI3 out
+```
+
+모든 모델은 서버 안에서 실행하며 통화 내용을 외부 AI 서비스로 보내지 않습니다.
+
+### ② 학습 파이프라인 (라벨 v2)
+
+```mermaid
+flowchart LR
+    DATA[("AI Hub 119 신고 데이터<br/>Train 29,200 · Val 3,640 통화")]
+
+    subgraph S1["① 채점 기준 (09)"]
+        direction TB
+        GOLD["Val 증상마다 50칸 추출<br/>Claude 판정 + 팀원 검수"]
+        GA["Gold A 200칸<br/>규칙·모델 고르기용"]
+        GB["Gold B 200칸<br/>최종 채점 전용 🔒"]
+        GOLD --> GA
+        GOLD --> GB
+    end
+
+    subgraph S2["② 라벨 고치기 (10 · 11)"]
+        direction TB
+        PICK["판정 모델 비교 (Gold A)<br/>Qwen3-14B 0.895 · 8B 0.880<br/>Kanana 0.790"]
+        JUDGE["Qwen3-14B가 Train 칸마다<br/>'신고자가 말했나?' 판정"]
+        RULE["RuleV2<br/>확률 ≥ 0.9만 수정 · 애매하면 마스크<br/>열상 안전장치 · 전신쇠약 유지"]
+        PICK --> JUDGE --> RULE
+    end
+
+    subgraph S3["③ 학습 (12)"]
+        direction TB
+        TA["확정 모델<br/>고친 라벨 (라벨 v2)"]
+        TB2["추정 모델<br/>원래 라벨"]
+    end
+
+    EVAL["④ 최종 채점 (scripts)<br/>Gold B 가중 Macro F1<br/>paired bootstrap 2,000회"]
+
+    DATA --> S1
+    S1 --> S2
+    S2 --> S3
+    S3 --> EVAL
+
+    classDef lock fill:#FDECEE,stroke:#D62839,color:#1F2937
+    classDef ours fill:#14213D,stroke:#14213D,color:#FFFFFF
+    class GB lock
+    class TA,TB2 ours
+```
+
+- Gold A는 판정 모델과 수정 규칙을 고를 때만 보고, Gold B는 ④에서 한 번만 엽니다.
+- 추정 모델은 ②를 거치지 않고 원래 라벨 그대로 학습합니다.
+
+### ③ 증상 분류 모델 구조 (`src/model.py`의 `ChunkMaxClassifier`)
+
+```mermaid
+flowchart LR
+    IN["통화 녹취록<br/>발화를 [SEP]으로 연결"] --> CH["토큰화 후 조각 나누기<br/>512토큰 · 128토큰 겹침<br/>조각 N개"]
+    CH --> ENC["KoELECTRA-base 인코더<br/>12층 · 768차원 · 1.1억 파라미터<br/>전체 층 파인튜닝"]
+    ENC --> CLS["조각마다 [CLS] 벡터<br/>N × 768"]
+    CLS --> HEAD["Dropout 0.1<br/>Linear 768 → 8<br/>N × 8"]
+    HEAD --> MAX["같은 통화 조각끼리<br/>증상별 최댓값<br/>1 × 8"]
+    MAX --> SIG["sigmoid<br/>≥ 0.5 이면 증상 있음"]
+    SIG --> OUT["증상 8개<br/>고열 · 구토·오심 · 두통 · 복통<br/>어지러움 · 열상 · 전신쇠약 · 호흡곤란"]
+
+    LOSS["학습: BCE with logits<br/>pos_weight = (음성/양성)^0.75<br/>애매한 칸은 손실에서 제외"] -.-> HEAD
+
+    classDef core fill:#14213D,stroke:#14213D,color:#FFFFFF
+    class ENC core
+```
+
+증상 이야기가 통화 어디에 나오든 그 조각의 점수가 통화 점수를 끌어올리도록 최댓값으로 합칩니다.
+
 ## 1. 왜 라벨부터 고쳤나
 
 처음 모델(증상 9개, Macro F1 0.637)이 틀린 Val 칸을 통화와 하나씩 대조했습니다.
