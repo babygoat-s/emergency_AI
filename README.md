@@ -1,6 +1,9 @@
-# emergency_AI: 119 신고 통화 증상 분류 모델
+# emergency_AI: 119 신고 통화 증상·화자 분류 모델
 
-119 상담원 보조 서비스 **일링구**의 AI 저장소입니다. 신고 통화 녹취록을 읽고 증상 8개를 찾는 KoELECTRA 모델을 만들고 평가한 코드, 노트북, 결과표가 들어 있습니다.
+119 상담원 보조 서비스 **일링구**의 AI 저장소입니다. 두 모델의 학습 코드, 노트북, 결과표가 들어 있습니다.
+
+- **증상 분류 (KoELECTRA):** 신고 통화 녹취록을 읽고 증상 8개를 찾습니다. 이 문서의 1~6장.
+- **화자 분류 (Wav2Vec 2.0):** 발화 음성이 119 대원인지 신고자인지 고릅니다. 7장과 [`speaker/`](speaker/).
 
 - 백엔드(서비스 연결): [emergency_backend](https://github.com/babygoat-s/emergency_backend)
 - 화면: [emergency_frontend](https://github.com/babygoat-s/emergency_frontend)
@@ -14,6 +17,7 @@
 | 모델 | `monologg/koelectra-base-v3-discriminator` 전체 층 파인튜닝 + 선형층. 512토큰 조각(겹침 128)의 증상별 최댓값 |
 | 핵심 발견 | 원래 라벨의 상당수가 통화 내용과 맞지 않음 → 라벨을 고친 **확정 모델**과 원래 라벨 그대로의 **추정 모델** 두 개로 나눔 |
 | 최종 성능 | 확정 모델 Gold B 가중 Macro F1 **0.829** (95% 구간 0.760~0.901). 같은 모델을 원래 라벨로 학습하면 0.601 |
+| 화자 분류 | Wav2Vec 2.0 base 상위 4층 + 분류기 학습. Val 111,947 발화 정확도 **91.66%** (ResNet18 90.65%, MFCC+MLP 85.46%) |
 | 서비스 속도 | CPU 2스레드, 통화 1건 평균 **0.13초** (`results/14_속도_KoELECTRA.json`) |
 
 ![최종 성능](docs/figures/09_GoldB_최종성능.png)
@@ -34,7 +38,7 @@ flowchart LR
         VAD --> SPK
     end
 
-    subgraph SYMPTOM["증상 분류 (이 저장소)"]
+    subgraph SYMPTOM["증상 분류"]
         direction TB
         A["확정 모델<br/>KoELECTRA · 라벨 v2<br/>A_label_v2.pt"]
         B["추정 모델<br/>KoELECTRA · 원래 라벨<br/>B_original.pt"]
@@ -60,7 +64,7 @@ flowchart LR
 
     classDef ours fill:#14213D,stroke:#14213D,color:#FFFFFF
     classDef out fill:#FDECEE,stroke:#D62839,color:#1F2937
-    class A,B ours
+    class A,B,SPK ours
     class UI1,UI2,UI3 out
 ```
 
@@ -225,6 +229,36 @@ flowchart LR
 - **정답 대본 기준:** 위 점수는 사람이 받아 적은 녹취록 입력 기준입니다. 서비스의 음성 인식(STT) 입력에서는 전사 오류 때문에 낮아집니다. 배포 사이트 29통화에서 말한 증상의 64%를 찾았습니다(백엔드 QA).
 - **범위:** 서울 구급 2022년 통화, 증상 46종 중 8개만 다룹니다. 부정 답변("~는 없어요")을 따로 처리하지 않습니다.
 
+## 7. 화자 분류 모델 (Wav2Vec 2.0)
+
+증상 모델과 조언 LLM이 "누가 말했는지"를 알 수 있도록, 발화 구간마다 119 대원 / 신고자를 고릅니다. 자세한 내용은 [`speaker/README.md`](speaker/README.md).
+
+```mermaid
+flowchart LR
+    W["발화 구간<br/>16kHz · 최대 4초"] --> CNN["CNN 특징 추출기<br/>❄ 동결"]
+    CNN --> PROJ["Feature Projection<br/>🔥 학습"]
+    PROJ --> L18["Transformer 1~8층<br/>❄ 동결"]
+    L18 --> L912["Transformer 9~12층<br/>🔥 학습"]
+    L912 --> POOL["마스크 평균 풀링<br/>(B, 768)"]
+    POOL --> HEAD["768→256→2<br/>🔥 학습"]
+    HEAD --> OUT["대원 / 신고자"]
+
+    classDef frozen fill:#EEF1F6,stroke:#9AA3B2,color:#1F2937
+    classDef train fill:#14213D,stroke:#14213D,color:#FFFFFF
+    class CNN,L18 frozen
+    class PROJ,L912,HEAD train
+```
+
+| 모델 | Val 정확도 | F1 | A100 학습 |
+|---|---|---|---|
+| **Wav2Vec 2.0 (선정)** | **91.66%** | 0.9165 (Macro) | 2시간 50분 |
+| ResNet18 + Log-Mel | 90.65% | 0.9126 (신고자) | 1시간 45분 |
+| MFCC 통계 + MLP | 85.46% | 0.8532 (Macro) | 약 25분 |
+
+- **왜 위 4층만 학습했나:** 9,457만 파라미터 중 2,894만(30.6%)만 학습해 시간과 메모리를 줄이고, 아래층의 일반 음향 표현은 그대로 둡니다. 새로 만든 분류기에는 더 큰 학습률(5e-4, 백본 1e-4)을 줍니다.
+- **학습 곡선:** Val 정확도 0.904 → 0.912 → 0.917, Val loss도 계속 감소 (`results/S1_화자모델_학습로그.csv`).
+- **한계:** 영어 음성으로 사전학습한 모델이며 다국어 모델(XLS-R 등)과 비교하지 않았습니다. 서비스에서는 VAD가 자른 구간을 쓰므로 배포 사이트 20통화의 신고자 구간 정답률은 69%로 낮아집니다.
+
 ## 폴더 구조
 
 ```
@@ -243,9 +277,10 @@ notebooks/    00 → 12 순서대로 실행 (Colab)
   09 Gold Val 만들기 · 10 판정 모델 비교 · 11 Qwen3-14B Train 판정 · 12 라벨 v2 학습·채점
 scripts/      최종 채점과 비교 (로컬 실행, 결과 13·14)
   goldb_채점.py · llm_confirm.py · llm_estimate.py · score_confirm.py · score_llm.py · speed_backend.py
-results/      점수표·분포표. 앞 번호 = 만든 노트북·단계 (통화 원문 없음)
+results/      점수표·분포표. 앞 번호 = 만든 노트북·단계, S = 화자 모델 (통화 원문 없음)
 docs/         미리 정한 판단 규칙(v1, v2), 그래프(figures/)
 serving/      백엔드 연결용 분류기 예시 (기준값 0.5)
+speaker/      화자 분류 모델 (Wav2Vec 2.0): model.py · inference.py · 학습 노트북
 ```
 
 ## 재현
@@ -265,15 +300,16 @@ pip install -r requirements.txt
 
 백엔드 `app/models/koelectra.py`가 확정 모델(`SYMPTOM_MODEL_PATH`)과 추정 모델(`SYMPTOM_ESTIMATOR_MODEL_PATH`)을 불러옵니다. 구조와 입력 방식은 이 저장소의 학습 코드와 같고, 기준값은 0.5입니다. `serving/symptom_model.py`는 같은 방식을 이 저장소 안에서 시험해 보는 예시입니다.
 
-화자(상담원/신고자) 분류 모델은 Wav2Vec 2.0 기반으로 대회 단계에서 학습했으며, 서비스 코드는 백엔드 `app/models/wav2vec2_speakers.py`에 있습니다.
+화자 분류는 백엔드 `app/models/wav2vec2_speakers.py`(`SPEAKER_MODEL_PATH`)가 `speaker/model.py`와 같은 구조로 가중치를 불러옵니다.
 
 ## 모델 가중치와 데이터
 
-- 가중치(`A_label_v2.pt`, `B_original.pt`, 각 약 450MB)는 용량 때문에 GitHub에 올리지 않습니다.
+- 가중치(`A_label_v2.pt`, `B_original.pt` 각 약 450MB, 화자 모델 `.pth`)는 용량 때문에 GitHub에 올리지 않습니다.
 - AI Hub 원본과 그 데이터에서 만든 파일(라벨 표, 판정 결과, Gold 표, 검수 파일, 예측 확률)은 이용 조건 때문에 넣지 않습니다. `results/`에는 집계된 숫자만 있습니다.
 
 ## 참고문헌
 
+- Baevski et al. (2020). wav2vec 2.0: A Framework for Self-Supervised Learning of Speech Representations. *NeurIPS*.
 - Clark et al. (2020). ELECTRA: Pre-training Text Encoders as Discriminators Rather Than Generators. *ICLR*.
 - Northcutt, Jiang, Chuang (2021). Confident Learning: Estimating Uncertainty in Dataset Labels. *JAIR* 70.
 - Northcutt, Athalye, Mueller (2021). Pervasive Label Errors in Test Sets Destabilize Machine Learning Benchmarks. *NeurIPS Datasets and Benchmarks*.

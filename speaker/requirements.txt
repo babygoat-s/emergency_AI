@@ -1,0 +1,6 @@
+torch>=2.3,<3
+torchaudio>=2.3,<3
+transformers>=4.45,<5
+soundfile>=0.12,<1
+numpy>=1.24,<3
+tqdm>=4.60,<5

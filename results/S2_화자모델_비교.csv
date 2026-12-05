@@ -1,0 +1,4 @@
+model,val_accuracy,f1,f1_type,train_time_A100,epochs,input
+Wav2Vec 2.0 base (상위 4층 + 헤드 학습),0.9166,0.9165,macro,2h50m,3,원음 16kHz 최대 4초
+ResNet18 (ImageNet 사전학습),0.9065,0.9126,speaker1,1h45m,3,Log-Mel 5초 고정
+MFCC + MLP,0.8546,0.8532,macro,약 25m,5,MFCC·Delta 통계 240차원
